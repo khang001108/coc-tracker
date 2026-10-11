@@ -76,7 +76,6 @@ export function MedalRewardBox() {
   }
 
   async function load() {
-    setLoading(true);
     try {
       const [elig, hist, permRes] = await Promise.all([
         api.getMedalEligibility(),
@@ -110,7 +109,7 @@ export function MedalRewardBox() {
     try {
       await api.saveSetting("medal_reward_reset_cwl_count", String(n));
       flashMsg("Đã lưu số vòng mỗi mùa", "success");
-      load();
+      await load();
     } catch (e: any) { flashMsg(e.message || "Lỗi lưu (cần đăng nhập Admin)"); }
   }
 
@@ -125,25 +124,29 @@ export function MedalRewardBox() {
   async function handleSaveSelected() {
     if (selectedTags.size === 0) return;
     const chosen = notAwardedYet.filter(m => m.eligible && selectedTags.has(m.player_tag));
+    if (chosen.length === 0) { flashMsg("Không còn người đủ điều kiện để lưu. Tải lại danh sách rồi thử lại."); return; }
     if (!(await confirm(`Xác nhận ĐÃ trao huy chương trong game cho ${chosen.length} người đã tích? Họ sẽ được xét nhận lại từ mùa tiếp theo (sau vòng ${resetCount}).\n\n🔒 Sau khi xác nhận, CHỈ ADMIN mới sửa/xoá lại được — bạn (Đồng thủ lĩnh) sẽ không tự sửa lại được nữa.`))) return;
     setSavingSelected(true);
     let okCount = 0;
+    let failure: string | null = null;
     for (const m of chosen) {
       try {
         await api.awardMedal(m.player_tag, m.player_name, noteDraft[m.player_tag] || undefined);
         okCount++;
       } catch (e: any) {
-        flashMsg(e.message || `Lỗi ghi nhận cho ${m.player_name}`);
+        failure = `${m.player_name}: ${e.message || "Lỗi ghi nhận trao thưởng"}`;
         break; // dừng lại nếu có lỗi (vd hết quyền giữa chừng) để tránh spam lỗi
       }
     }
     if (okCount > 0) {
-      flashMsg(`Đã lưu trao thưởng cho ${okCount} người`, "success");
       setSelectedTags(new Set());
       setNoteDraft({});
     }
-    setSavingSelected(false);
+    flashMsg(failure
+      ? `${okCount ? `Đã lưu ${okCount} người. ` : ""}Không lưu được ${failure}`
+      : `Đã lưu trao thưởng cho ${okCount} người`, failure ? "error" : "success");
     await load();
+    setSavingSelected(false);
   }
 
   async function copyAwardedList() {
@@ -368,7 +371,7 @@ export function MedalRewardBox() {
                 )}
                 <div className="space-y-1.5">
                   {notAwardedYet.map(m => {
-                    const canCheckThis = perm.is_admin || (perm.can_award && awardedThisSeason.length === 0);
+                    const canCheckThis = perm.can_award && (perm.is_admin || awardedThisSeason.length === 0);
                     return (
                     <div key={m.player_tag} className={`flex items-center gap-2 rounded-xl px-3 py-2 ${m.eligible ? "bg-gray-800/50" : "bg-purple-500/5 border border-purple-500/15 opacity-70"}`}>
                       {m.eligible ? (
@@ -395,7 +398,7 @@ export function MedalRewardBox() {
                     </div>
                   );})}
                 </div>
-                {(perm.is_admin || (perm.can_award && awardedThisSeason.length === 0)) && notAwardedYet.some(m => m.eligible) && (
+                {perm.can_award && (perm.is_admin || awardedThisSeason.length === 0) && notAwardedYet.some(m => m.eligible) && (
                   <>
                     <p className="text-[11px] text-purple-300">🔒 Sau khi bấm Lưu, chỉ Admin mới sửa/xoá lại được — kiểm tra kỹ danh sách đã tích trước khi xác nhận.</p>
                     <button onClick={handleSaveSelected} disabled={selectedTags.size === 0 || savingSelected}
@@ -408,7 +411,7 @@ export function MedalRewardBox() {
                   <p className="text-[11px] text-gray-600">Cần Admin đăng nhập để trao thêm cho vòng này.</p>
                 )}
                 {!perm.can_award && isLoggedIn && (
-                  <p className="text-[11px] text-gray-600">Chỉ Đồng thủ lĩnh trở lên mới xác nhận trao thưởng được.</p>
+                  <p className="text-[11px] text-gray-400">Cần đăng nhập tài khoản thành viên Đồng thủ lĩnh hoặc Thủ lĩnh để lưu danh sách trao thưởng. Quyền Admin chỉ dùng để đổi số vòng và xoá lịch sử.</p>
                 )}
                 {!isLoggedIn && (
                   <p className="text-[11px] text-gray-600">Đăng nhập bằng tài khoản Đồng thủ lĩnh trở lên để xác nhận trao thưởng.</p>
@@ -558,7 +561,7 @@ export function MedalRewardBox() {
         );
       })()}
 
-      {msg && <MiniToast msg={msg.text} type={msg.type} />}
+      {msg && <Portal><div className="fixed bottom-5 left-1/2 z-[60] w-[min(90vw,28rem)] -translate-x-1/2 pointer-events-none shadow-xl"><MiniToast msg={msg.text} type={msg.type} /></div></Portal>}
     </div>
   );
 }

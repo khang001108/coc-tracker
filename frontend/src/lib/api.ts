@@ -1,3 +1,5 @@
+import { getClanHeader } from "./clanContext";
+
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const TOKEN_KEY = "coc_admin_token";
 const MEMBER_TOKEN_KEY = "coc_member_token";
@@ -295,6 +297,7 @@ export const api = {
       headers: {
         ...(getAdminToken() ? { "X-Admin-Token": getAdminToken()! } : {}),
         ...(member ? { "X-Member-Token": member.token } : {}),
+        ...getClanHeader(),
       },
     });
     if (!res.ok) return { is_admin: false, can_award: false };
@@ -311,6 +314,7 @@ export const api = {
       headers: {
         "Content-Type": "application/json",
         ...(member ? { "X-Member-Token": member.token } : {}),
+        ...getClanHeader(),
       },
       body: JSON.stringify({ player_tag, player_name, note }),
     });
@@ -328,6 +332,7 @@ export const api = {
       cache: "no-store",
       headers: {
         ...(getAdminToken() ? { "X-Admin-Token": getAdminToken()! } : {}),
+        ...getClanHeader(),
       },
     });
     if (!res.ok) {
