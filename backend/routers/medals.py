@@ -16,16 +16,16 @@ PHÂN QUYỀN (theo yêu cầu người dùng):
     lập, tránh Đồng thủ lĩnh tự ý xoá lịch sử của nhau.
 
 Sau khi được đánh dấu, người đó bị "tích và mờ" — tạm loại khỏi danh sách ưu
-tiên nhận huy chương ở (các) mùa CWL kế tiếp, để nhường suất cho người khác.
+tiên nhận huy chương trong mùa trao thưởng hiện tại, để nhường suất cho người khác.
 
 ĐÁNH SỐ MÙA: dùng số tuần tự 1, 2, 3... (season_number) thay vì chuỗi
 "YYYY-MM" thô của CoC API — vì lúc đang trao thưởng, clan có thể KHÔNG ở
 trong mùa CWL nào (CoC không trả về season lúc đó), và bảng cwl_season_log
 (mùa CWL thật đã hoàn thành — PART 23) có thể vẫn còn rỗng lúc mới dùng tính
 năng này. season_number = số mùa CWL thật ĐÃ hoàn thành + 1, tức "đang ở mùa
-thứ mấy kể từ khi bắt đầu dùng tính năng". Sau đủ số lần cấu hình ở Cài đặt
-(medal_reward_reset_cwl_count, mặc định 3), người đó tự động đủ điều kiện
-nhận lại (remaining = reset_count - (current_season_number - awarded_season_number)).
+thứ mấy kể từ khi bắt đầu dùng tính năng". Mỗi medal_reward_reset_cwl_count
+vòng CWL thật (mặc định 3) là một mùa trao thưởng. Sang mùa mới, danh sách
+đã chốt của mùa trước hết hiệu lực; season_number vẫn tăng để giữ lịch sử.
 """
 from fastapi import APIRouter, HTTPException, Request, Depends, Header, Query
 from supabase_client import get_supabase
@@ -53,6 +53,21 @@ def _current_season_number(sb, clan_id: int) -> int:
     res = sb.table("cwl_season_log").select("season").eq("clan_id", clan_id).execute()
     completed = len(res.data or [])
     return completed + 1
+
+
+def _cycle_start(season_number: int, reset_count: int) -> int:
+    return ((season_number - 1) // reset_count) * reset_count + 1
+
+
+def _latest_awards_in_cycle(awards: list[dict], season_number: int,
+                            reset_count: int) -> dict[str, dict]:
+    cycle_start = _cycle_start(season_number, reset_count)
+    latest: dict[str, dict] = {}
+    for award in awards:  # newest entries first
+        awarded_season = award.get("season_number") or 1
+        if cycle_start <= awarded_season <= season_number:
+            latest.setdefault(award["player_tag"], award)
+    return latest
 
 
 async def _get_member_role(clan_id: int, member_tag: str) -> str | None:
@@ -104,10 +119,8 @@ async def get_eligibility(request: Request):
 
     awards_res = (sb.table("medal_reward_log").select("*").eq("clan_id", clan_id)
                   .order("created_at", desc=True).execute())
-    last_award_by_tag: dict = {}
-    for a in (awards_res.data or []):
-        if a["player_tag"] not in last_award_by_tag:  # đã sort desc — dòng đầu tiên là gần nhất
-            last_award_by_tag[a["player_tag"]] = a
+    last_award_by_tag = _latest_awards_in_cycle(
+        awards_res.data or [], current_season_number, reset_count)
 
     result = []
     awarded_this_season = 0
@@ -119,14 +132,13 @@ async def get_eligibility(request: Request):
                             "remaining_seasons": 0, "last_award": None, "awarded_this_season": False})
             continue
         last_season_number = last.get("season_number") or 1
-        seasons_passed = current_season_number - last_season_number
-        remaining = max(0, reset_count - seasons_passed)
+        remaining = _cycle_start(current_season_number, reset_count) + reset_count - current_season_number
         awarded_this_season_flag = last_season_number == current_season_number
         if awarded_this_season_flag:
             awarded_this_season += 1
         result.append({
             "player_tag": tag_, "player_name": m["name"],
-            "eligible": remaining <= 0, "remaining_seasons": remaining,
+            "eligible": False, "remaining_seasons": remaining,
             "last_award": {"season_number": last_season_number, "created_at": last["created_at"], "awarded_by": last.get("awarded_by")},
             "awarded_this_season": awarded_this_season_flag,
         })
@@ -209,16 +221,9 @@ async def get_suggestions(request: Request, weeks: int = Query(8, le=26)):
     current_season_number = _current_season_number(sb, clan_id)
     awards_res = (sb.table("medal_reward_log").select("*").eq("clan_id", clan_id)
                   .order("created_at", desc=True).execute())
-    last_award_by_tag: dict = {}
-    for a in (awards_res.data or []):
-        if a["player_tag"] not in last_award_by_tag:
-            last_award_by_tag[a["player_tag"]] = a
-    limited_tags = set()
-    for tag_, last in last_award_by_tag.items():
-        last_season_number = last.get("season_number") or 1
-        seasons_passed = current_season_number - last_season_number
-        if max(0, reset_count - seasons_passed) > 0:
-            limited_tags.add(tag_)
+    # Suggestions target the next round, whose cycle may have just reset.
+    limited_tags = set(_latest_awards_in_cycle(
+        awards_res.data or [], current_season_number + 1, reset_count))
 
     reports_res = (sb.table("weekly_report_log").select("report,created_at").eq("clan_id", clan_id)
                    .order("created_at", desc=True).limit(weeks).execute())

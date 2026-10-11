@@ -39,7 +39,7 @@ function MiniToast({ msg, type = "error" }: { msg: string; type?: "error" | "suc
  * PHÂN QUYỀN:
  *  - Xác nhận "Đã trao" → CHỈ member đăng nhập với vai trò Đồng thủ lĩnh trở
  *    lên (backend tự kiểm tra qua /api/medals/my-permission, không tin FE).
- *  - Sửa/xoá lịch sử + đổi số vòng khôi phục → CHỈ Admin (mật khẩu web).
+ *  - Sửa/xoá lịch sử + đổi số vòng mỗi mùa → CHỈ Admin (mật khẩu web).
  */
 export function MedalRewardBox() {
   const confirm = useConfirm();
@@ -67,6 +67,8 @@ export function MedalRewardBox() {
   const [selectedCandidate, setSelectedCandidate] = useState<any>(null);
 
   const isLoggedIn = !!getAdminToken() || !!getMemberAuth();
+  const currentRoundNumber = currentSeasonNumber == null ? null : ((currentSeasonNumber - 1) % resetCount) + 1;
+  const nextRoundNumber = currentRoundNumber == null ? null : (currentRoundNumber % resetCount) + 1;
 
   function flashMsg(text: string, type: "error" | "success" = "error") {
     setMsg({ text, type });
@@ -104,10 +106,10 @@ export function MedalRewardBox() {
 
   async function saveResetCount() {
     const n = parseInt(resetCountInput, 10);
-    if (!n || n < 1) { flashMsg("Số lần WCL phải ≥ 1"); return; }
+    if (!n || n < 1) { flashMsg("Số vòng phải ≥ 1"); return; }
     try {
       await api.saveSetting("medal_reward_reset_cwl_count", String(n));
-      flashMsg("Đã lưu thời gian khôi phục", "success");
+      flashMsg("Đã lưu số vòng mỗi mùa", "success");
       load();
     } catch (e: any) { flashMsg(e.message || "Lỗi lưu (cần đăng nhập Admin)"); }
   }
@@ -123,7 +125,7 @@ export function MedalRewardBox() {
   async function handleSaveSelected() {
     if (selectedTags.size === 0) return;
     const chosen = notAwardedYet.filter(m => m.eligible && selectedTags.has(m.player_tag));
-    if (!(await confirm(`Xác nhận ĐÃ trao huy chương trong game cho ${chosen.length} người đã tích? Họ sẽ bị tạm giới hạn nhận lại trong ${resetCount} vòng CWL kế tiếp.\n\n🔒 Sau khi xác nhận, CHỈ ADMIN mới sửa/xoá lại được — bạn (Đồng thủ lĩnh) sẽ không tự sửa lại được nữa.`))) return;
+    if (!(await confirm(`Xác nhận ĐÃ trao huy chương trong game cho ${chosen.length} người đã tích? Họ sẽ được xét nhận lại từ mùa tiếp theo (sau vòng ${resetCount}).\n\n🔒 Sau khi xác nhận, CHỈ ADMIN mới sửa/xoá lại được — bạn (Đồng thủ lĩnh) sẽ không tự sửa lại được nữa.`))) return;
     setSavingSelected(true);
     let okCount = 0;
     for (const m of chosen) {
@@ -146,7 +148,7 @@ export function MedalRewardBox() {
 
   async function copyAwardedList() {
     const lines = [
-      `🎖️ Trao thưởng CWL${currentSeasonNumber != null ? ` — Vòng ${currentSeasonNumber}` : ""} (${awardedThisSeason.length}/${members.length})`,
+      `🎖️ Trao thưởng CWL${currentRoundNumber != null ? ` — Vòng ${currentRoundNumber}` : ""} (${awardedThisSeason.length}/${members.length})`,
     ];
     if (awardedThisSeason.length > 0) {
       lines.push(`Đã trao: ${awardedThisSeason.map(m => m.player_name).join(", ")}`);
@@ -166,7 +168,7 @@ export function MedalRewardBox() {
   const [suggestionsCopied, setSuggestionsCopied] = useState(false);
   function copySuggestions() {
     const lines = [
-      `✨ GỢI Ý TIỀM NĂNG${currentSeasonNumber != null ? ` — Vòng ${currentSeasonNumber + 1}` : ""} (${WEEKS_PRESETS[weeksIdx]} tuần gần nhất):`,
+      `✨ GỢI Ý TIỀM NĂNG${nextRoundNumber != null ? ` — Vòng ${nextRoundNumber}` : ""} (${WEEKS_PRESETS[weeksIdx]} tuần gần nhất):`,
       ...suggestions.map((s, i) => `${i + 1}. ${s.player_name}: 🏵️${s.reputation || 0}${s.highlights ? ` · ${s.highlights} nổi bật` : ""}`),
     ];
     navigator.clipboard.writeText(lines.join("\n"));
@@ -232,7 +234,7 @@ export function MedalRewardBox() {
               <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
                 <p className="text-xs font-semibold text-white flex items-center gap-1.5">
                   <Sparkles size={12} className="text-yellow-400"/> Gợi ý tiềm năng vòng tiếp theo
-                  {currentSeasonNumber != null && <span className="badge-gold text-[9px]">Vòng {currentSeasonNumber + 1}</span>}
+                  {nextRoundNumber != null && <span className="badge-gold text-[9px]">Vòng {nextRoundNumber}</span>}
                 </p>
                 <div className="flex items-center gap-1.5">
                   <button onClick={() => setWeeksIdx(i => Math.max(0, i - 1))} disabled={weeksIdx <= 0}
@@ -303,7 +305,7 @@ export function MedalRewardBox() {
               <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                 <h3 className="font-bold text-white flex items-center gap-2">
                   <Award size={18} className="text-yellow-400"/> Đã trao thưởng vòng này
-                  {currentSeasonNumber != null && <span className="badge-gold text-[10px]">Vòng {currentSeasonNumber}</span>}
+                  {currentRoundNumber != null && <span className="badge-gold text-[10px]">Vòng {currentRoundNumber}</span>}
                 </h3>
                 <span className="flex items-center gap-2 shrink-0">
                   <span className="text-xs text-gray-500">{awardedThisSeason.length}/{members.length} thành viên</span>
@@ -353,7 +355,7 @@ export function MedalRewardBox() {
               <div className="space-y-3">
                 {perm.is_admin && (
                   <div className="flex items-center gap-2">
-                    <label className="text-xs text-gray-400 shrink-0">Khôi phục sau (vòng CWL thật):</label>
+                    <label className="text-xs text-gray-400 shrink-0">Số vòng mỗi mùa:</label>
                     <input type="number" min={1} value={resetCountInput} onChange={e => setResetCountInput(e.target.value)}
                       className="input !py-1 !px-2 w-16 text-sm"/>
                     <button onClick={saveResetCount} className="btn-secondary text-xs px-2 py-1">Lưu</button>
@@ -472,8 +474,9 @@ export function MedalRewardBox() {
         // theo VÒNG bên trong mùa đó — vd resetCount=3: Mùa 1 = Vòng 1,2,3.
         const byMua: Record<number, Record<number, any[]>> = {};
         for (const h of history) {
-          const vong = h.season_number ?? 1;
-          const mua = Math.ceil(vong / Math.max(1, resetCount));
+          const seasonNumber = h.season_number ?? 1;
+          const mua = Math.ceil(seasonNumber / Math.max(1, resetCount));
+          const vong = ((seasonNumber - 1) % Math.max(1, resetCount)) + 1;
           (byMua[mua] ||= {});
           (byMua[mua][vong] ||= []).push(h);
         }
@@ -482,7 +485,7 @@ export function MedalRewardBox() {
 
         function copyVong(vong: number, entries: any[]) {
           const lines = [
-            `🎖️ Lịch sử trao thưởng — Vòng ${vong}:`,
+            `🎖️ Lịch sử trao thưởng — Mùa ${selectedMua}, Vòng ${vong}:`,
             ...entries.map(h => `- ${h.player_name} (${new Date(h.created_at).toLocaleDateString("vi-VN")}${h.awarded_by ? `, bởi ${h.awarded_by}` : ""})`),
           ];
           navigator.clipboard.writeText(lines.join("\n"));
