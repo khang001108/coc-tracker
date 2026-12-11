@@ -27,6 +27,7 @@ thứ mấy kể từ khi bắt đầu dùng tính năng". Mỗi medal_reward_re
 vòng CWL thật (mặc định 3) là một mùa trao thưởng. Sang mùa mới, danh sách
 đã chốt của mùa trước hết hiệu lực; season_number vẫn tăng để giữ lịch sử.
 """
+from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, Depends, Header, Query
 from supabase_client import get_supabase
 from clan_context import get_clan_id, get_tag_by_clan_id
@@ -191,6 +192,36 @@ async def get_history(request: Request, limit: int = Query(50, le=200)):
     res = (sb.table("medal_reward_log").select("*").eq("clan_id", clan_id)
            .order("created_at", desc=True).limit(limit).execute())
     return res.data or []
+
+
+@router.delete("/history")
+async def reset_history(request: Request,
+                        scope: Literal["round", "season", "all"] = Query(...),
+                        expected_round: int | None = Query(default=None, ge=1),
+                        expected_reset_count: int | None = Query(default=None, ge=1),
+                        _: bool = Depends(require_admin)):
+    """Reset lịch sử trao thưởng của đúng clan; không đụng bảng CWL/War khác."""
+    # Với thao tác xoá hàng loạt, bắt buộc chỉ rõ clan (không fallback clan 1).
+    raw_clan_id = request.headers.get("X-Clan-ID", "")
+    if not raw_clan_id.isdigit() or int(raw_clan_id) < 1:
+        raise HTTPException(400, "Cần chỉ rõ clan cần reset")
+    clan_id = int(raw_clan_id)
+    sb = get_supabase()
+    query = sb.table("medal_reward_log").delete().eq("clan_id", clan_id)
+    if scope != "all":
+        current_round = _current_season_number(sb, clan_id)
+        reset_count = _reset_count(sb)
+        if expected_round != current_round or expected_reset_count != reset_count:
+            raise HTTPException(409, "Vòng hoặc cấu hình mùa đã thay đổi. Tải lại rồi thử lại.")
+        start = current_round if scope == "round" else _cycle_start(current_round, reset_count)
+        end = current_round if scope == "round" else start + reset_count - 1
+        # NULL cũ được giao diện và logic eligibility coi là vòng 1.
+        if start == 1:
+            query = query.or_(f"season_number.is.null,and(season_number.gte.{start},season_number.lte.{end})")
+        else:
+            query = query.gte("season_number", start).lte("season_number", end)
+    query.execute()
+    return {"ok": True}
 
 
 @router.delete("/history/{entry_id}")

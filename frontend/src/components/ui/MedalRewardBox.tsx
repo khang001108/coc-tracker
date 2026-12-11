@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import { api, getAdminToken, getMemberAuth } from "@/lib/api";
-import { Award, Lock, CheckCircle2, Sparkles, Medal, Copy, Check, Clock, ChevronLeft, ChevronRight } from "lucide-react";
+import { getCurrentClanId, getCurrentClanInfo } from "@/lib/clanContext";
+import { Award, Lock, CheckCircle2, Sparkles, Medal, Copy, Check, Clock, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import { useRoleMap } from "@/lib/useRoleMap";
 import { useRosterMap } from "@/lib/useRosterMap";
 import { NameEffect } from "@/components/ui/NameEffect";
@@ -63,6 +64,8 @@ export function MedalRewardBox() {
   const [awardedCopied, setAwardedCopied] = useState(false);
   const [selectedTags, setSelectedTags] = useState<Set<string>>(new Set());
   const [savingSelected, setSavingSelected] = useState(false);
+  const [resettingHistory, setResettingHistory] = useState(false);
+  const [suggestionsRevision, setSuggestionsRevision] = useState(0);
   const [showAllSuggestions, setShowAllSuggestions] = useState(false);
   const [selectedCandidate, setSelectedCandidate] = useState<any>(null);
 
@@ -98,10 +101,12 @@ export function MedalRewardBox() {
   const [weeksIdx, setWeeksIdx] = useState(1); // mặc định 8 tuần
   const [suggestionsLoading, setSuggestionsLoading] = useState(true);
   useEffect(() => {
+    let active = true;
     setSuggestionsLoading(true);
-    api.getMedalSuggestions(WEEKS_PRESETS[weeksIdx]).then((sug: any) => setSuggestions(sug.candidates || []))
-      .catch(() => {}).finally(() => setSuggestionsLoading(false));
-  }, [weeksIdx]);
+    api.getMedalSuggestions(WEEKS_PRESETS[weeksIdx]).then((sug: any) => { if (active) setSuggestions(sug.candidates || []); })
+      .catch(() => { if (active) setSuggestions([]); }).finally(() => { if (active) setSuggestionsLoading(false); });
+    return () => { active = false; };
+  }, [weeksIdx, suggestionsRevision]);
 
   async function saveResetCount() {
     const n = parseInt(resetCountInput, 10);
@@ -183,6 +188,38 @@ export function MedalRewardBox() {
     if (!(await confirm({ message: `Xoá lượt trao thưởng của "${name}"? Người này sẽ được xét nhận lại ngay.`, danger: true }))) return;
     try { await api.deleteMedalHistory(id); await load(); }
     catch (e: any) { flashMsg(e.message || "Lỗi xoá (cần đăng nhập Admin)"); }
+  }
+
+  async function handleResetHistory(scope: "round" | "season" | "all") {
+    if (!perm.is_admin || resettingHistory || savingSelected) return;
+    const clanId = getCurrentClanId();
+    const clanName = getCurrentClanInfo()?.clan_name || `Clan #${clanId}`;
+    const round = currentSeasonNumber;
+    const count = resetCount;
+    const label = scope === "round" ? `vòng hiện tại (Vòng ${currentRoundNumber})`
+      : scope === "season" ? `mùa hiện tại (Mùa ${Math.ceil((round || 1) / count)})`
+      : "toàn bộ lịch sử trao thưởng CWL";
+    setResettingHistory(true);
+    try {
+      if (!(await confirm({ title: "Reset dữ liệu trao thưởng CWL", danger: true,
+        confirmText: "Xoá vĩnh viễn", message: `Clan: ${clanName}\nXoá ${label}?\n\nCác lượt đánh dấu trong phạm vi này sẽ bị xoá vĩnh viễn. Quyền xét thưởng sẽ được tính lại theo lịch sử còn lại. Không ảnh hưởng huy chương đã trao thật trong game, danh vọng, coins hay lịch sử War/CWL.` }))) return;
+      if (getCurrentClanId() !== clanId) { flashMsg("Clan đã thay đổi. Vui lòng thử lại."); return; }
+      await api.resetMedalHistory(scope, clanId, round, count);
+      setSelectedMua(null);
+      setSelectedTags(new Set());
+      setNoteDraft({});
+      setSelectedCandidate(null);
+      setSuggestions([]);
+      setSuggestionsRevision(v => v + 1);
+      // Xoá toàn bộ thì có thể cập nhật ngay cả khi lần tải lại bị lỗi.
+      if (scope === "all") {
+        setHistory([]);
+        setMembers(prev => prev.map(m => ({ ...m, eligible: true, remaining_seasons: 0, last_award: null, awarded_this_season: false })));
+      }
+      flashMsg("Đã reset dữ liệu trao thưởng CWL", "success");
+      await load();
+    } catch (e: any) { flashMsg(e.message || "Không reset được dữ liệu CWL"); }
+    finally { setResettingHistory(false); }
   }
 
   const awardedThisSeason = members.filter(m => m.awarded_this_season);
@@ -513,6 +550,18 @@ export function MedalRewardBox() {
                 <button onClick={() => { setShowHistory(false); setSelectedMua(null); }} className="text-gray-400 text-sm">✕</button>
               </div>
 
+              {perm.is_admin && (
+                <div className="rounded-xl border border-red-500/25 bg-red-500/5 p-3 space-y-2">
+                  <p className="text-xs font-semibold text-red-400 flex items-center gap-1.5"><Trash2 size={14}/> Reset dữ liệu trao thưởng</p>
+                  <p className="text-[11px] text-gray-400">Chỉ xoá dữ liệu đánh dấu của clan hiện tại. Không thể hoàn tác.</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button disabled={resettingHistory || savingSelected || currentSeasonNumber == null} onClick={() => handleResetHistory("round")} className="rounded-lg border border-red-500/30 px-2 py-2 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-40">Xoá vòng hiện tại</button>
+                    <button disabled={resettingHistory || savingSelected || currentSeasonNumber == null} onClick={() => handleResetHistory("season")} className="rounded-lg border border-red-500/30 px-2 py-2 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-40">Xoá mùa hiện tại</button>
+                    <button disabled={resettingHistory || savingSelected} onClick={() => handleResetHistory("all")} className="col-span-2 rounded-lg bg-red-600/80 px-2 py-2 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-40">{resettingHistory ? "Đang xử lý…" : "Reset toàn bộ lịch sử"}</button>
+                  </div>
+                </div>
+              )}
+
               {history.length === 0 ? (
                 <p className="text-xs text-gray-600">Chưa có lượt trao thưởng nào.</p>
               ) : selectedMua == null ? (
@@ -546,7 +595,7 @@ export function MedalRewardBox() {
                             <MarqueeText className="text-white flex-1"><NameEffect effectKey={rosterMap[h.player_tag]?.equipped_effect}>{h.player_name}</NameEffect></MarqueeText>
                             <span className="text-gray-600 shrink-0">{new Date(h.created_at).toLocaleDateString("vi-VN")}</span>
                             {perm.is_admin && (
-                              <button onClick={() => handleDeleteHistory(h.id, h.player_name)} className="text-red-400 hover:underline shrink-0">Xoá</button>
+                              <button disabled={resettingHistory} onClick={() => handleDeleteHistory(h.id, h.player_name)} className="text-red-400 hover:underline shrink-0 disabled:opacity-40">Xoá</button>
                             )}
                           </div>
                         ))}

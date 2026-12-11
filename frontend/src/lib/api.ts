@@ -325,6 +325,20 @@ export const api = {
     return res.json();
   },
   getMedalHistory: (limit = 50) => apiFetch(`/api/medals/history?limit=${limit}`),
+  resetMedalHistory: async (scope: "round" | "season" | "all", clanId: number, expectedRound: number | null, expectedResetCount: number) => {
+    if (!Number.isSafeInteger(clanId) || clanId < 1) throw new Error("Clan không hợp lệ");
+    const params = new URLSearchParams({ scope });
+    if (scope !== "all") {
+      if (expectedRound == null) throw new Error("Chưa xác định được vòng hiện tại");
+      params.set("expected_round", String(expectedRound));
+      params.set("expected_reset_count", String(expectedResetCount));
+    }
+    // Không tự retry thao tác xoá hàng loạt; gửi clan đã xác nhận rõ ràng.
+    return apiFetch(`/api/medals/history?${params.toString()}`, {
+      method: "DELETE",
+      headers: { "X-Clan-ID": String(clanId) },
+    }, 0);
+  },
   deleteMedalHistory: async (id: number) => {
     // CHỈ Admin xoá được (backend yêu cầu require_admin).
     const res = await fetch(`${API}/api/medals/history/${id}`, {
