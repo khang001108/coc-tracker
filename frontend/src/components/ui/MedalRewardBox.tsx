@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, getAdminToken, getMemberAuth } from "@/lib/api";
 import { getCurrentClanId, getCurrentClanInfo } from "@/lib/clanContext";
 import { Award, Lock, CheckCircle2, Sparkles, Medal, Copy, Check, Clock, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
@@ -71,42 +71,61 @@ export function MedalRewardBox() {
 
   const isLoggedIn = !!getAdminToken() || !!getMemberAuth();
   const currentRoundNumber = currentSeasonNumber == null ? null : ((currentSeasonNumber - 1) % resetCount) + 1;
-  const nextRoundNumber = currentRoundNumber == null ? null : (currentRoundNumber % resetCount) + 1;
+  const currentCycleNumber = currentSeasonNumber == null ? null : Math.ceil(currentSeasonNumber / resetCount);
+  const loadRevision = useRef(0);
 
   function flashMsg(text: string, type: "error" | "success" = "error") {
     setMsg({ text, type });
     setTimeout(() => setMsg(null), 4000);
   }
 
-  async function load() {
+  async function load(strict = false) {
+    const revision = ++loadRevision.current;
+    const clanId = getCurrentClanId();
     try {
       const [elig, hist, permRes] = await Promise.all([
         api.getMedalEligibility(),
-        api.getMedalHistory(50).catch(() => []),
+        api.getMedalHistory(200),
         api.getMedalPermission().catch(() => ({ is_admin: false, can_award: false })),
       ]);
+      if (revision !== loadRevision.current || clanId !== getCurrentClanId()) {
+        if (strict) throw new Error("Clan hoặc dữ liệu đã thay đổi. Vui lòng tải lại.");
+        return;
+      }
       setMembers(elig.members || []);
       setResetCount(elig.reset_cwl_count || 3);
       setResetCountInput(String(elig.reset_cwl_count || 3));
       setCurrentSeasonNumber(elig.current_season_number ?? null);
       setHistory(hist || []);
       setPerm(permRes);
+      setSuggestions([]);
+      setSuggestionsRevision(v => v + 1);
+      return { elig, hist };
     } catch (e: any) {
+      if (strict) throw e;
       flashMsg(e.message || "Không tải được dữ liệu — kiểm tra kết nối tới server");
-    } finally { setLoading(false); }
+    } finally { if (revision === loadRevision.current) setLoading(false); }
   }
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); return () => { loadRevision.current++; }; }, []);
 
   const WEEKS_PRESETS = [4, 8, 12, 16, 24];
   const [weeksIdx, setWeeksIdx] = useState(1); // mặc định 8 tuần
   const [suggestionsLoading, setSuggestionsLoading] = useState(true);
   useEffect(() => {
     let active = true;
+    if (currentSeasonNumber == null || resettingHistory) return;
     setSuggestionsLoading(true);
-    api.getMedalSuggestions(WEEKS_PRESETS[weeksIdx]).then((sug: any) => { if (active) setSuggestions(sug.candidates || []); })
-      .catch(() => { if (active) setSuggestions([]); }).finally(() => { if (active) setSuggestionsLoading(false); });
+    setSuggestions([]);
+    api.getMedalSuggestions(WEEKS_PRESETS[weeksIdx]).then((sug: any) => {
+      if (!active) return;
+      if (sug.current_season_number !== currentSeasonNumber) {
+        throw new Error("Dữ liệu vòng thưởng chưa đồng bộ. Tải lại trang hoặc kiểm tra backend.");
+      }
+      setSuggestions(sug.candidates || []);
+    }).catch((e: any) => { if (active) { setSuggestions([]); flashMsg(e.message || "Không tải được gợi ý"); } })
+      .finally(() => { if (active) setSuggestionsLoading(false); });
     return () => { active = false; };
-  }, [weeksIdx, suggestionsRevision]);
+  }, [weeksIdx, suggestionsRevision, currentSeasonNumber, resettingHistory]);
 
   async function saveResetCount() {
     const n = parseInt(resetCountInput, 10);
@@ -176,7 +195,7 @@ export function MedalRewardBox() {
   const [suggestionsCopied, setSuggestionsCopied] = useState(false);
   function copySuggestions() {
     const lines = [
-      `✨ GỢI Ý TIỀM NĂNG${nextRoundNumber != null ? ` — Vòng ${nextRoundNumber}` : ""} (${WEEKS_PRESETS[weeksIdx]} tuần gần nhất):`,
+      `✨ GỢI Ý TIỀM NĂNG${currentRoundNumber != null ? ` — Vòng ${currentRoundNumber}` : ""} (${WEEKS_PRESETS[weeksIdx]} tuần gần nhất):`,
       ...suggestions.map((s, i) => `${i + 1}. ${s.player_name}: 🏵️${s.reputation || 0}${s.highlights ? ` · ${s.highlights} nổi bật` : ""}`),
     ];
     navigator.clipboard.writeText(lines.join("\n"));
@@ -186,7 +205,7 @@ export function MedalRewardBox() {
 
   async function handleDeleteHistory(id: number, name: string) {
     if (!(await confirm({ message: `Xoá lượt trao thưởng của "${name}"? Người này sẽ được xét nhận lại ngay.`, danger: true }))) return;
-    try { await api.deleteMedalHistory(id); await load(); }
+    try { await api.deleteMedalHistory(id); await load(true); flashMsg("Đã xoá lượt trao thưởng", "success"); }
     catch (e: any) { flashMsg(e.message || "Lỗi xoá (cần đăng nhập Admin)"); }
   }
 
@@ -198,26 +217,28 @@ export function MedalRewardBox() {
     const count = resetCount;
     const label = scope === "round" ? `vòng hiện tại (Vòng ${currentRoundNumber})`
       : scope === "season" ? `mùa hiện tại (Mùa ${Math.ceil((round || 1) / count)})`
-      : "toàn bộ lịch sử trao thưởng CWL";
+      : "toàn bộ lịch sử trao thưởng CWL (trở về Mùa 1, Vòng 1)";
     setResettingHistory(true);
     try {
       if (!(await confirm({ title: "Reset dữ liệu trao thưởng CWL", danger: true,
         confirmText: "Xoá vĩnh viễn", message: `Clan: ${clanName}\nXoá ${label}?\n\nCác lượt đánh dấu trong phạm vi này sẽ bị xoá vĩnh viễn. Quyền xét thưởng sẽ được tính lại theo lịch sử còn lại. Không ảnh hưởng huy chương đã trao thật trong game, danh vọng, coins hay lịch sử War/CWL.` }))) return;
       if (getCurrentClanId() !== clanId) { flashMsg("Clan đã thay đổi. Vui lòng thử lại."); return; }
-      await api.resetMedalHistory(scope, clanId, round, count);
+      const result = await api.resetMedalHistory(scope, clanId, round, count);
+      if (result?.verified !== true || result.clan_id !== clanId || result.scope !== scope || result.remaining !== 0 || (scope === "all" && result.current_season_number !== 1)) {
+        throw new Error("Backend chưa xác nhận reset đầy đủ. Kiểm tra đã deploy backend mới rồi thử lại.");
+      }
+      if (getCurrentClanId() !== clanId) return;
       setSelectedMua(null);
       setSelectedTags(new Set());
       setNoteDraft({});
       setSelectedCandidate(null);
       setSuggestions([]);
       setSuggestionsRevision(v => v + 1);
-      // Xoá toàn bộ thì có thể cập nhật ngay cả khi lần tải lại bị lỗi.
-      if (scope === "all") {
-        setHistory([]);
-        setMembers(prev => prev.map(m => ({ ...m, eligible: true, remaining_seasons: 0, last_award: null, awarded_this_season: false })));
+      const fresh = await load(true);
+      if (scope === "all" && (!fresh || fresh.hist.length !== 0 || fresh.elig.current_season_number !== 1 || fresh.elig.members.some((m: any) => !m.eligible || m.awarded_this_season))) {
+        throw new Error("Đã gửi reset nhưng dữ liệu đọc lại chưa về Mùa 1/Vòng 1. Hãy thử lại.");
       }
-      flashMsg("Đã reset dữ liệu trao thưởng CWL", "success");
-      await load();
+      flashMsg(scope === "all" ? `Đã reset ${result.deleted} lượt — Mùa 1, Vòng 1` : `Đã xoá ${result.deleted} lượt trao thưởng`, "success");
     } catch (e: any) { flashMsg(e.message || "Không reset được dữ liệu CWL"); }
     finally { setResettingHistory(false); }
   }
@@ -237,6 +258,7 @@ export function MedalRewardBox() {
 
   return (
     <div className="space-y-4">
+      {currentCycleNumber != null && <p className="text-xs font-semibold text-yellow-400">Mùa {currentCycleNumber} · Vòng {currentRoundNumber} · {members.filter(m => m.eligible).length}/{members.length} đủ điều kiện</p>}
       <p className="text-xs text-gray-500">
         CoC không cho biết ai đã được trao huy chương trong game — Đồng thủ lĩnh trở lên tự đánh
         dấu sau khi trao thật trong game, hệ thống tự xoay vòng công bằng cho vòng kế tiếp.
@@ -244,9 +266,9 @@ export function MedalRewardBox() {
 
       {/* Lưới các mục — bấm vào 1 ô để xem chi tiết dạng popup */}
       <div className="grid grid-cols-2 gap-3">
-        <button onClick={() => setShowSuggestions(true)} className="card flex flex-col items-center justify-center gap-2 py-5 hover:brightness-110 transition-all">
+        <button onClick={() => { setShowSuggestions(true); setSuggestionsRevision(v => v + 1); }} className="card flex flex-col items-center justify-center gap-2 py-5 hover:brightness-110 transition-all">
           <Sparkles size={22} className="text-yellow-400"/>
-          <span className="text-xs font-semibold text-white text-center leading-tight">Gợi ý tiềm năng vòng tiếp theo</span>
+          <span className="text-xs font-semibold text-white text-center leading-tight">Gợi ý trao thưởng vòng này</span>
         </button>
         <button onClick={() => setShowAwarded(true)} className="card flex flex-col items-center justify-center gap-2 py-5 hover:brightness-110 transition-all relative">
           <Award size={22} className="text-yellow-400"/>
@@ -273,8 +295,8 @@ export function MedalRewardBox() {
               onClick={e => e.stopPropagation()}>
               <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
                 <p className="text-xs font-semibold text-white flex items-center gap-1.5">
-                  <Sparkles size={12} className="text-yellow-400"/> Gợi ý tiềm năng vòng tiếp theo
-                  {nextRoundNumber != null && <span className="badge-gold text-[9px]">Vòng {nextRoundNumber}</span>}
+                  <Sparkles size={12} className="text-yellow-400"/> Gợi ý trao thưởng vòng này
+                  {currentRoundNumber != null && <span className="badge-gold text-[9px]">Vòng {currentRoundNumber}</span>}
                 </p>
                 <div className="flex items-center gap-1.5">
                   <button onClick={() => setWeeksIdx(i => Math.max(0, i - 1))} disabled={weeksIdx <= 0}
@@ -305,8 +327,7 @@ export function MedalRewardBox() {
                 <div className="h-32 bg-gray-800 rounded-xl animate-pulse"/>
               ) : suggestions.length === 0 ? (
                 <p className="text-sm text-gray-600 text-center py-3">
-                  Chưa có dữ liệu — Báo cáo tuần cần chạy ít nhất 1 lần (tự động mỗi thứ 2, hoặc admin bấm
-                  "Tạo lại ngay" ở tab Báo cáo tuần) mới có gợi ý ở đây.
+                  Không có ứng viên đủ điều kiện trong vòng này, hoặc chưa tải được dữ liệu.
                 </p>
               ) : (
                 <>
@@ -318,7 +339,7 @@ export function MedalRewardBox() {
                         <MarqueeText className="text-xs text-gray-200 w-20 shrink-0"><NameEffect effectKey={rosterMap[s.player_tag]?.equipped_effect}>{s.player_name}</NameEffect></MarqueeText>
                         <div className="flex-1 h-2.5 rounded-full bg-gray-800 overflow-hidden">
                           <div className="h-full rounded-full bg-gradient-to-r from-yellow-500 to-orange-400"
-                            style={{ width: `${(s.score / maxScore) * 100}%` }}/>
+                            style={{ width: `${Math.max(0, (s.score / maxScore) * 100)}%` }}/>
                         </div>
                         <span className="text-[10px] text-cyan-300 w-28 text-right shrink-0">🏵️{s.reputation || 0}{s.highlights ? ` · ${s.highlights} nổi bật` : ""}</span>
                       </button>
@@ -438,7 +459,7 @@ export function MedalRewardBox() {
                 {perm.can_award && (perm.is_admin || awardedThisSeason.length === 0) && notAwardedYet.some(m => m.eligible) && (
                   <>
                     <p className="text-[11px] text-purple-300">🔒 Sau khi bấm Lưu, chỉ Admin mới sửa/xoá lại được — kiểm tra kỹ danh sách đã tích trước khi xác nhận.</p>
-                    <button onClick={handleSaveSelected} disabled={selectedTags.size === 0 || savingSelected}
+                    <button onClick={handleSaveSelected} disabled={selectedTags.size === 0 || savingSelected || resettingHistory}
                       className="btn-gold w-full text-sm disabled:opacity-40">
                       {savingSelected ? "Đang lưu..." : `Lưu (${selectedTags.size} đã tích)`}
                     </button>
@@ -553,7 +574,7 @@ export function MedalRewardBox() {
               {perm.is_admin && (
                 <div className="rounded-xl border border-red-500/25 bg-red-500/5 p-3 space-y-2">
                   <p className="text-xs font-semibold text-red-400 flex items-center gap-1.5"><Trash2 size={14}/> Reset dữ liệu trao thưởng</p>
-                  <p className="text-[11px] text-gray-400">Chỉ xoá dữ liệu đánh dấu của clan hiện tại. Không thể hoàn tác.</p>
+                  <p className="text-[11px] text-gray-400">Chỉ xoá dữ liệu đánh dấu của clan hiện tại. Reset toàn bộ đưa về Mùa 1, Vòng 1. Không thể hoàn tác.</p>
                   <div className="grid grid-cols-2 gap-2">
                     <button disabled={resettingHistory || savingSelected || currentSeasonNumber == null} onClick={() => handleResetHistory("round")} className="rounded-lg border border-red-500/30 px-2 py-2 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-40">Xoá vòng hiện tại</button>
                     <button disabled={resettingHistory || savingSelected || currentSeasonNumber == null} onClick={() => handleResetHistory("season")} className="rounded-lg border border-red-500/30 px-2 py-2 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-40">Xoá mùa hiện tại</button>

@@ -18,14 +18,9 @@ PHÂN QUYỀN (theo yêu cầu người dùng):
 Sau khi được đánh dấu, người đó bị "tích và mờ" — tạm loại khỏi danh sách ưu
 tiên nhận huy chương trong mùa trao thưởng hiện tại, để nhường suất cho người khác.
 
-ĐÁNH SỐ MÙA: dùng số tuần tự 1, 2, 3... (season_number) thay vì chuỗi
-"YYYY-MM" thô của CoC API — vì lúc đang trao thưởng, clan có thể KHÔNG ở
-trong mùa CWL nào (CoC không trả về season lúc đó), và bảng cwl_season_log
-(mùa CWL thật đã hoàn thành — PART 23) có thể vẫn còn rỗng lúc mới dùng tính
-năng này. season_number = số mùa CWL thật ĐÃ hoàn thành + 1, tức "đang ở mùa
-thứ mấy kể từ khi bắt đầu dùng tính năng". Mỗi medal_reward_reset_cwl_count
-vòng CWL thật (mặc định 3) là một mùa trao thưởng. Sang mùa mới, danh sách
-đã chốt của mùa trước hết hiệu lực; season_number vẫn tăng để giữ lịch sử.
+ĐÁNH SỐ VÒNG: số mùa CWL thật đã hoàn thành kể từ mốc reset riêng
+của clan + 1. Giữ nguyên cwl_season_log; mỗi reset_count vòng là một
+mùa trao thưởng. Clan chưa reset giữ cách đếm cũ để tương thích.
 """
 from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, Depends, Header, Query
@@ -48,12 +43,57 @@ def _reset_count(sb) -> int:
         return 3
 
 
+def _completed_cwl_count(sb, clan_id: int) -> int:
+    res = (sb.table("cwl_season_log").select("id", count="exact", head=True)
+           .eq("clan_id", clan_id).execute())
+    if res.count is None:
+        raise HTTPException(503, "Không xác định được số vòng CWL đã hoàn thành")
+    return res.count
+
+
+def _baseline_key(clan_id: int) -> str:
+    return f"medal_reward_baseline_{clan_id}"
+
+
 def _current_season_number(sb, clan_id: int) -> int:
-    """Số mùa CWL thật đã hoàn thành (bảng cwl_season_log) + 1 = đang ở mùa
-    thứ mấy. Chưa có mùa nào hoàn thành → đang ở Mùa 1."""
-    res = sb.table("cwl_season_log").select("season").eq("clan_id", clan_id).execute()
-    completed = len(res.data or [])
-    return completed + 1
+    """Mốc đếm thưởng riêng từng clan, không sửa lịch sử CWL thật."""
+    res = (sb.table("settings").select("value")
+           .eq("key", _baseline_key(clan_id)).execute())
+    try:
+        baseline = max(0, int(res.data[0]["value"])) if res.data else 0
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(500, "Mốc reset thưởng CWL không hợp lệ")
+    return max(0, _completed_cwl_count(sb, clan_id) - baseline) + 1
+
+
+def _all_awards(sb, clan_id: int) -> list[dict]:
+    """Không bỏ sót người bị giới hạn do PostgREST giới hạn số dòng."""
+    rows = []
+    size = 500
+    while True:
+        res = (sb.table("medal_reward_log").select("*").eq("clan_id", clan_id)
+               .order("created_at", desc=True).order("id", desc=True)
+               .range(len(rows), len(rows) + size - 1).execute())
+        page = res.data or []
+        rows.extend(page)
+        if len(page) < size:
+            return rows
+
+
+def _filter_award_scope(query, start: int | None, end: int | None):
+    if start is None:
+        return query
+    if start == 1:
+        return query.or_(f"season_number.is.null,and(season_number.gte.{start},season_number.lte.{end})")
+    return query.gte("season_number", start).lte("season_number", end)
+
+
+def _award_count(sb, clan_id: int, start: int | None = None, end: int | None = None) -> int:
+    query = sb.table("medal_reward_log").select("id", count="exact", head=True).eq("clan_id", clan_id)
+    res = _filter_award_scope(query, start, end).execute()
+    if res.count is None:
+        raise HTTPException(503, "Không xác minh được số lượt trao thưởng trong cơ sở dữ liệu")
+    return res.count
 
 
 def _cycle_start(season_number: int, reset_count: int) -> int:
@@ -118,10 +158,8 @@ async def get_eligibility(request: Request):
     reset_count = _reset_count(sb)
     current_season_number = _current_season_number(sb, clan_id)
 
-    awards_res = (sb.table("medal_reward_log").select("*").eq("clan_id", clan_id)
-                  .order("created_at", desc=True).execute())
     last_award_by_tag = _latest_awards_in_cycle(
-        awards_res.data or [], current_season_number, reset_count)
+        _all_awards(sb, clan_id), current_season_number, reset_count)
 
     result = []
     awarded_this_season = 0
@@ -166,8 +204,6 @@ async def award_medal(request: Request, x_member_token: str | None = Header(defa
         raise HTTPException(400, "Thiếu player_tag/player_name")
 
     sb = get_supabase()
-    season_number = _current_season_number(sb, clan_id)
-
     # Chuỗi season thô của CoC (nếu có) — chỉ để tham khảo, không dùng để tính toán
     raw_season = None
     try:
@@ -178,6 +214,9 @@ async def award_medal(request: Request, x_member_token: str | None = Header(defa
     except Exception:
         pass
 
+    season_number = _current_season_number(sb, clan_id)
+    if player_tag in _latest_awards_in_cycle(_all_awards(sb, clan_id), season_number, _reset_count(sb)):
+        raise HTTPException(409, "Thành viên đã nhận thưởng trong mùa này")
     row = {"clan_id": clan_id, "player_tag": player_tag, "player_name": player_name,
            "season": raw_season or f"season-{season_number}", "season_number": season_number,
            "awarded_by": actor_name, "note": note}
@@ -207,7 +246,9 @@ async def reset_history(request: Request,
         raise HTTPException(400, "Cần chỉ rõ clan cần reset")
     clan_id = int(raw_clan_id)
     sb = get_supabase()
-    query = sb.table("medal_reward_log").delete().eq("clan_id", clan_id)
+    # Kiểm tra clan tồn tại trước khi ghi mốc reset.
+    await get_tag_by_clan_id(clan_id)
+    start = end = None
     if scope != "all":
         current_round = _current_season_number(sb, clan_id)
         reset_count = _reset_count(sb)
@@ -215,13 +256,22 @@ async def reset_history(request: Request,
             raise HTTPException(409, "Vòng hoặc cấu hình mùa đã thay đổi. Tải lại rồi thử lại.")
         start = current_round if scope == "round" else _cycle_start(current_round, reset_count)
         end = current_round if scope == "round" else start + reset_count - 1
-        # NULL cũ được giao diện và logic eligibility coi là vòng 1.
-        if start == 1:
-            query = query.or_(f"season_number.is.null,and(season_number.gte.{start},season_number.lte.{end})")
-        else:
-            query = query.gte("season_number", start).lte("season_number", end)
-    query.execute()
-    return {"ok": True}
+    before = _award_count(sb, clan_id, start, end)
+    query = sb.table("medal_reward_log").delete().eq("clan_id", clan_id)
+    _filter_award_scope(query, start, end).execute()
+    remaining = _award_count(sb, clan_id, start, end)
+    if remaining != 0:
+        raise HTTPException(409, f"Reset chưa hoàn tất: còn {remaining} lượt trao thưởng. Hãy thử lại.")
+    if scope == "all":
+        baseline = _completed_cwl_count(sb, clan_id)
+        sb.table("settings").upsert({"key": _baseline_key(clan_id), "value": str(baseline)}).execute()
+    current_round = _current_season_number(sb, clan_id)
+    if scope == "all" and current_round != 1:
+        raise HTTPException(409, "Mốc vòng thưởng chưa về 1. Hãy reset lại.")
+    if _award_count(sb, clan_id, start, end) != 0:
+        raise HTTPException(409, "Có lượt trao thưởng mới trong khi reset. Hãy thử lại.")
+    return {"ok": True, "verified": True, "scope": scope, "clan_id": clan_id,
+            "deleted": before, "remaining": 0, "current_season_number": current_round}
 
 
 @router.delete("/history/{entry_id}")
@@ -236,7 +286,7 @@ async def delete_history_entry(entry_id: int, request: Request, _: bool = Depend
 
 @router.get("/suggestions")
 async def get_suggestions(request: Request, weeks: int = Query(8, le=26)):
-    """Gợi ý ứng viên tiềm năng cho mùa CWL kế tiếp — CĂN CỨ CHÍNH là Danh
+    """Gợi ý ứng viên tiềm năng cho vòng thưởng hiện tại — CĂN CỨ CHÍNH là Danh
     vọng hiện có (thước đo toàn diện, tích luỹ nhiều tháng từ War/CWL/Donate/
     Raid/Clan Games...), CỘNG THÊM điểm phụ từ số lần lọt Top 5 'tốt' của Báo
     cáo tuần (War, Donate, Capital, Tấn công/Phòng thủ anh dũng, Coins) trong
@@ -250,11 +300,8 @@ async def get_suggestions(request: Request, weeks: int = Query(8, le=26)):
 
     reset_count = _reset_count(sb)
     current_season_number = _current_season_number(sb, clan_id)
-    awards_res = (sb.table("medal_reward_log").select("*").eq("clan_id", clan_id)
-                  .order("created_at", desc=True).execute())
-    # Suggestions target the next round, whose cycle may have just reset.
     limited_tags = set(_latest_awards_in_cycle(
-        awards_res.data or [], current_season_number + 1, reset_count))
+        _all_awards(sb, clan_id), current_season_number, reset_count))
 
     reports_res = (sb.table("weekly_report_log").select("report,created_at").eq("clan_id", clan_id)
                    .order("created_at", desc=True).limit(weeks).execute())
@@ -299,17 +346,18 @@ async def get_suggestions(request: Request, weeks: int = Query(8, le=26)):
     for e in by_tag.values():
         e["score"] = e.get("reputation", 0) + e["weekly_score"]
 
-    # Chỉ gợi ý người HIỆN CÒN trong clan — ai đã rời clan (dù chưa tới hạn
-    # dọn tài khoản 7 ngày) sẽ không thể tham gia mùa CWL kế tiếp nên loại
-    # khỏi danh sách, tránh gợi ý nhầm người đã nghỉ.
-    try:
-        from clan_context import get_tag_by_clan_id
-        from services.coc_api import get_clan_members
-        tag = await get_tag_by_clan_id(clan_id)
-        current_tags = {m["tag"] for m in (await get_clan_members(tag, clan_id=clan_id) if tag else [])}
-        by_tag = {t: e for t, e in by_tag.items() if t in current_tags}
-    except Exception:
-        pass  # lỗi gọi CoC API — thà hiện dư còn hơn lỗi cả tính năng
-
-    ranked = sorted(by_tag.values(), key=lambda e: -e["score"])
-    return {"weeks_considered": len(reports_res.data or []), "candidates": ranked[:30]}
+    # Cùng nguồn thành viên và điều kiện với /eligibility. Ai chưa có điểm
+    # vẫn đủ điều kiện, xếp sau người có điểm; không cắt danh sách ở 30.
+    tag = await get_tag_by_clan_id(clan_id)
+    members = await get_clan_members_resilient(tag, clan_id=clan_id) if tag else []
+    eligible = {m["tag"]: m for m in members if m["tag"] not in limited_tags}
+    by_tag = {t: e for t, e in by_tag.items() if t in eligible}
+    for t, m in eligible.items():
+        e = by_tag.setdefault(t, {"player_tag": t, "score": 0, "weekly_score": 0,
+                                  "highlights": 0, "category_counts": {}, "weeks": []})
+        e["player_name"] = m["name"]
+        e["reputation"] = rep_totals.get(t, {}).get("total", 0)
+        e["score"] = e["reputation"] + e["weekly_score"]
+    ranked = sorted(by_tag.values(), key=lambda e: (-e["score"], e["player_name"], e["player_tag"]))
+    return {"weeks_considered": len(reports_res.data or []), "candidates": ranked,
+            "current_season_number": current_season_number}
